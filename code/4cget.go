@@ -5,8 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/ioutil"
-	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,11 +14,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SegoCode/4cget/internal/mcp"
 )
 
 var version = "0.0"
 
-var monitorMode bool
 var cloudflareHintOnce sync.Once
 
 // SiteInfo holds the URL pattern, regex for image extraction, and an ID.
@@ -39,29 +38,92 @@ var siteInfoMap = map[string]SiteInfo{
 	},
 }
 
-// findImages extracts image URLs from the given HTML based on the site specified.
+type thread struct {
+	url, board, id, siteID string
+}
+
+func parseThread(raw string) (thread, error) {
+	u, err := url.ParseRequestURI(raw)
+	if err != nil {
+		return thread{}, fmt.Errorf("URL NOT VALID (Example: https://boards.4channel.org/w/thread/.../...)")
+	}
+	for _, site := range siteInfoMap {
+		base, err := url.Parse(site.URL)
+		if err != nil || u.Host != base.Host {
+			continue
+		}
+		parts := strings.SplitN(raw, "/", 7)
+		if len(parts) < 6 || parts[3] == "" || parts[5] == "" {
+			return thread{}, fmt.Errorf("expected /<board>/thread/<id>")
+		}
+		return thread{raw, parts[3], parts[5], site.ID}, nil
+	}
+	return thread{}, fmt.Errorf("Unsupported site")
+}
+
+func (t thread) createFolder(output string) (root, dir string, err error) {
+	root, err = filepath.Abs(output)
+	if err != nil {
+		return "", "", fmt.Errorf("Invalid output folder: %w", err)
+	}
+	dir = filepath.Join(root, t.board, t.id)
+	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
+		return "", "", fmt.Errorf("Error creating output folder: %w", err)
+	}
+	return root, dir, nil
+}
+
+type httpError struct {
+	status int
+	url    string
+}
+
+func (e httpError) Error() string {
+	message := fmt.Sprintf("Received HTTP %d for %s", e.status, e.url)
+	if e.status == 403 || e.status == 429 {
+		return message + " (possible Cloudflare challenge or rate limit)"
+	}
+	return message
+}
+
+func printCLIError(err error) {
+	if e, ok := err.(httpError); ok && (e.status == 403 || e.status == 429) {
+		printCloudflareHint(e.status)
+		return
+	}
+	fmt.Println("[!]", err)
+}
+
+func (t thread) listMedia(client *http.Client, requireOK bool) ([]string, error) {
+	resp, err := client.Get(t.url)
+	if err != nil {
+		return nil, fmt.Errorf("Error fetching URL: %w", err)
+	}
+	defer resp.Body.Close()
+	// The CLI historically scans non-200 pages except for access challenges.
+	if resp.StatusCode == 403 || resp.StatusCode == 429 || (requireOK && resp.StatusCode != 200) {
+		return nil, httpError{resp.StatusCode, t.url}
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("Error reading thread: %w", err)
+	}
+	return findImages(string(body), t.siteID), nil
+}
+
 func findImages(html, siteID string) []string {
-	var out []string
-	siteInfo, exists := siteInfoMap[siteID]
-	if !exists {
-		fmt.Printf("No site information found for ID: %s\n", siteID)
-		return out
-	}
-
-	matches := siteInfo.ImgRE.FindAllStringSubmatch(html, -1)
+	matches := siteInfoMap[siteID].ImgRE.FindAllStringSubmatch(html, -1)
+	out := make([]string, 0, len(matches))
 	for _, match := range matches {
-		url := strings.Replace(match[1], "//i.4cdn.org", "https://i.4cdn.org", 1)
-		out = append(out, url)
+		out = append(out, "https:"+match[1])
 	}
-
-	uniqueOut := unique(out) // Clear array of duplicates
-	return uniqueOut
+	return unique(out)
 }
 
 // unique removes duplicate strings from a slice.
 func unique(input []string) []string {
 	u := make(map[string]bool)
-	var uniqueList []string
+	uniqueList := input[:0]
 	for _, val := range input {
 		if _, ok := u[val]; !ok {
 			u[val] = true
@@ -82,48 +144,107 @@ func printCloudflareHint(status int) {
 	})
 }
 
-func downloadFile(wg *sync.WaitGroup, url string, fileName string, path string, client *http.Client) {
-	defer wg.Done()
+type downloadJob struct {
+	client       *http.Client
+	dir          string
+	delay        time.Duration
+	skipExisting bool
+	verbose      bool
+}
 
-	resp, err := client.Get(url)
+func (job downloadJob) downloadFile(src, path string) (int64, error) {
+	resp, err := job.client.Get(src)
 	if err != nil {
-		fmt.Println("[!] Error downloading file:", err)
-		return
+		return 0, fmt.Errorf("Error downloading file: %w", err)
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode == 403 || resp.StatusCode == 429 {
-		printCloudflareHint(resp.StatusCode)
-		return
+	if resp.StatusCode != http.StatusOK {
+		return 0, httpError{resp.StatusCode, src}
 	}
 
-	if resp.StatusCode != 404 && resp.StatusCode == 200 {
-		filePath := filepath.Join(path, fileName)
-		if _, err := os.Stat(filePath); os.IsNotExist(err) || !monitorMode {
-			img, err := os.Create(filePath)
-			if err != nil {
-				fmt.Println("[!] Error creating file:", err)
-				return
-			}
-			defer img.Close()
-
-			b, err := io.Copy(img, resp.Body)
-			if err != nil {
-				fmt.Println("[!] Error copying response body:", err)
-				return
-			}
-
-			suffixes := []string{"B", "KB", "MB", "GB", "TB"}
-
-			base := math.Log(float64(b)) / math.Log(1024)
-			getSize := math.Pow(1024, base-math.Floor(base))
-			getSuffix := suffixes[int(math.Floor(base))]
-
-			fmt.Printf("File downloaded: %s - Size: %.2f %s\n", fileName, getSize, getSuffix)
+	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if job.skipExisting {
+		flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	}
+	img, err := os.OpenFile(path, flags, 0666)
+	if err != nil {
+		if job.skipExisting && os.IsExist(err) {
+			return 0, os.ErrExist
 		}
-	} else {
-		fmt.Printf("[!] Received HTTP %d for %s\n", resp.StatusCode, url)
+		return 0, fmt.Errorf("Error creating file: %w", err)
 	}
+	n, err := io.Copy(img, resp.Body)
+	if closeErr := img.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		if job.skipExisting {
+			os.Remove(path) // A partial file must not be skipped on the next pass.
+		}
+		return 0, fmt.Errorf("Error copying response body: %w", err)
+	}
+	return n, nil
+}
+
+func printDownloaded(name string, n int64) {
+	size := float64(n)
+	units := [...]string{"B", "KB", "MB", "GB", "TB"}
+	i := 0
+	for size >= 1024 && i < len(units)-1 {
+		size /= 1024
+		i++
+	}
+	fmt.Printf("File downloaded: %s - Size: %.2f %s\n", name, size, units[i])
+}
+
+func (job downloadJob) download(urls []string) (downloaded, skipped int, failures []string) {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	failures = []string{}
+	save := func(src, path string) {
+		defer wg.Done()
+		name := filepath.Base(path)
+		n, err := job.downloadFile(src, path)
+		mu.Lock()
+		defer mu.Unlock()
+		switch err {
+		case os.ErrExist:
+			skipped++
+		case nil:
+			downloaded++
+			if job.verbose {
+				printDownloaded(name, n)
+			}
+		default:
+			if job.verbose {
+				printCLIError(err)
+			} else {
+				failures = append(failures, name+": "+err.Error())
+			}
+		}
+	}
+
+	started := 0
+	for _, src := range urls {
+		path := filepath.Join(job.dir, filepath.Base(src))
+		if job.skipExisting {
+			if _, err := os.Stat(path); err == nil {
+				continue
+			}
+		}
+		wg.Add(1)
+		if job.delay > 0 {
+			if started > 0 {
+				time.Sleep(job.delay)
+			}
+			save(src, path)
+		} else {
+			go save(src, path)
+		}
+		started++
+	}
+	wg.Wait()
+	return downloaded, skipped + len(urls) - started, failures
 }
 
 // checkForUpdates checks the latest release from GitHub and compares it with the current version.
@@ -184,10 +305,12 @@ func displayHelp() {
 
 Usage:
   4cget [options] <thread_url>
+  4cget --mcp
 
 Options:
   --help                 Display this help message.
   --version              Display the installed version.
+  --mcp                  Run the local MCP server over stdin/stdout (use alone).
   --monitor <seconds>    Enable monitor mode with interval in seconds.
                          The program will check for new images every specified interval.
   --sleep <seconds>      Sleep duration in seconds between downloads.
@@ -220,11 +343,59 @@ Note:
 `)
 }
 
+var mediaURL = regexp.MustCompile(`^https://i\.4cdn\.org/[a-z0-9]+/[0-9]+\.[a-zA-Z0-9]+$`)
+var threadURL = regexp.MustCompile(`^https://boards\.4chan\.org/[a-z0-9]+/thread/[0-9]+(/[^/?#]*)?/?$`)
+
+func callTool(call mcp.Call) (any, error) {
+	raw, _, _ := strings.Cut(call.URL, "#")
+	raw, _, _ = strings.Cut(raw, "?")
+	if !threadURL.MatchString(raw) {
+		return nil, fmt.Errorf("expected https://boards.4chan.org/<board>/thread/<id>[/slug]")
+	}
+	t, err := parseThread(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	client := &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	urls, err := t.listMedia(client, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, src := range urls {
+		if !mediaURL.MatchString(src) {
+			return nil, fmt.Errorf("unexpected media URL in thread")
+		}
+	}
+
+	result := map[string]any{"board": t.board, "thread": t.id, "totalFound": len(urls)}
+	if call.Name == "list_thread_media" {
+		result["urls"] = urls
+		return result, nil
+	}
+
+	_, dir, err := t.createFolder(call.Output)
+	if err != nil {
+		return nil, err
+	}
+	job := downloadJob{client: client, dir: dir, delay: time.Duration(call.Sleep) * time.Second, skipExisting: true}
+	downloaded, skipped, failures := job.download(urls)
+	result["outputDir"] = dir
+	result["downloaded"] = downloaded
+	result["skipped"] = skipped
+	result["errors"] = failures
+	if len(failures) > 0 {
+		return result, fmt.Errorf("%d downloads failed", len(failures))
+	}
+	return result, nil
+}
+
 func main() {
-	var wg sync.WaitGroup
-	var inputUrl string
-	var thread string
-	var siteID string
 	for _, arg := range os.Args[1:] {
 		if arg == "--version" || arg == "--version=true" {
 			fmt.Printf("4cget %s\n", version)
@@ -236,6 +407,7 @@ func main() {
 	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 	helpFlag := fs.Bool("help", false, "Display this help message")
 	versionFlag := fs.Bool("version", false, "Display the installed version")
+	mcpFlag := fs.Bool("mcp", false, "Run the local MCP server over stdio")
 	monitorIntervalFlag := fs.Int("monitor", 0, "Enable monitor mode with interval in seconds")
 	sleepFlag := fs.Int("sleep", 0, "Sleep duration in seconds between downloads")
 	outputFlag := fs.String("o", ".", "Root output folder")
@@ -251,7 +423,7 @@ func main() {
 		}
 		if strings.HasPrefix(arg, "--") {
 			flagArgs = append(flagArgs, arg)
-			if arg != "--help" && arg != "--version" && !strings.Contains(arg, "=") {
+			if arg != "--help" && arg != "--version" && arg != "--mcp" && !strings.Contains(arg, "=") {
 				if i+1 >= len(os.Args) {
 					fmt.Printf("Flag %s requires a value.\n", arg)
 					os.Exit(1)
@@ -279,15 +451,27 @@ func main() {
 		return
 	}
 
+	if *mcpFlag {
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "--mcp must be used alone.")
+			os.Exit(1)
+		}
+		if err := mcp.Serve(os.Stdin, os.Stdout, version, callTool); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Input URL validation
 	if len(args) < 1 {
 		fmt.Println("[!] USAGE: 4cget [options] <thread_url>")
 		fmt.Println("Use '--help' to see available options.")
 		os.Exit(1)
 	}
-	inputUrl = args[0]
+	inputUrl := args[0]
 
-	monitorMode = (*monitorIntervalFlag > 0)
+	monitorMode := *monitorIntervalFlag > 0
 	secondsIteration := *monitorIntervalFlag
 	sleepDuration := *sleepFlag
 	if monitorMode && sleepDuration > 0 {
@@ -295,26 +479,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	parsedURL, errParse := url.ParseRequestURI(inputUrl)
-	if errParse != nil {
-		fmt.Println("[!] URL NOT VALID (Example: https://boards.4channel.org/w/thread/.../...)")
-		os.Exit(1)
-	}
-
-	for _, site := range siteInfoMap {
-		parsedSiteURL, err := url.Parse(site.URL)
-		if err != nil {
-			fmt.Printf("Error parsing site URL %s: %v\n", site.URL, err)
-			continue
-		}
-		if parsedURL.Host == parsedSiteURL.Host {
-			siteID = site.ID
-			break
-		}
-	}
-
-	if siteID == "" {
-		fmt.Println("[!] Unsupported site")
+	t, err := parseThread(inputUrl)
+	if err != nil {
+		printCLIError(err)
 		os.Exit(1)
 	}
 
@@ -341,64 +508,28 @@ func main() {
 	start := time.Now()
 	files := 0
 
-	// Parse board and thread from URL
-	parts := strings.Split(inputUrl, "/")
-	board := parts[3]
-
-	thread = parts[5]
-
-	// Create the board/thread structure under the selected output root.
-	actualPath, err := filepath.Abs(*outputFlag)
+	root, dir, err := t.createFolder(*outputFlag)
 	if err != nil {
-		fmt.Println("[!] Invalid output folder:", err)
+		printCLIError(err)
 		os.Exit(1)
 	}
-	pathResult := filepath.Join(actualPath, board, thread)
-	if err := os.MkdirAll(pathResult, os.ModePerm); err != nil {
-		fmt.Println("[!] Error creating output folder:", err)
-		os.Exit(1)
+	fmt.Printf("Folder created : %s...\n\n", root)
+
+	job := downloadJob{
+		client:       &http.Client{},
+		dir:          dir,
+		delay:        time.Duration(sleepDuration) * time.Second,
+		skipExisting: monitorMode,
+		verbose:      true,
 	}
-
-	fmt.Println("Folder created : " + actualPath + "...\n")
-
-	client := &http.Client{}
-
-	for { // Main loop for monitorMode
-		resp, err := client.Get(inputUrl)
+	for {
+		urls, err := t.listMedia(job.client, false)
 		if err != nil {
-			fmt.Println("[!] Error fetching URL:", err)
+			printCLIError(err)
 			os.Exit(1)
 		}
-		if resp.StatusCode == 403 || resp.StatusCode == 429 {
-			resp.Body.Close()
-			printCloudflareHint(resp.StatusCode)
-			os.Exit(1)
-		}
-		body, _ := ioutil.ReadAll(resp.Body)
-		resp.Body.Close()
-		imageURLs := findImages(string(body), siteID)
-		for i, each := range imageURLs {
-			parts := strings.Split(each, "/")
-			nameImg := parts[len(parts)-1]
-			if monitorMode {
-				filePath := filepath.Join(pathResult, nameImg)
-				if _, err := os.Stat(filePath); err == nil {
-					continue
-				}
-			}
-			wg.Add(1)
-			if sleepDuration > 0 {
-				downloadFile(&wg, each, nameImg, pathResult, client)
-			} else {
-				go downloadFile(&wg, each, nameImg, pathResult, client)
-			}
-			files++
-
-			if sleepDuration > 0 && i < len(imageURLs)-1 {
-				time.Sleep(time.Duration(sleepDuration) * time.Second)
-			}
-		}
-		wg.Wait()
+		_, skipped, _ := job.download(urls)
+		files += len(urls) - skipped
 		if !monitorMode {
 			break // Exit main loop
 		} else {
