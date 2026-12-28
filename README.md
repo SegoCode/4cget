@@ -6,7 +6,6 @@
   <a href="#about">About</a> •
   <a href="#features">Features</a> •
   <a href="#quick-start--information">Quick Start & Information</a> •
-  <a href="#mcp">MCP</a> •
   <a href="#download">Download</a> 
 </p>
 
@@ -134,7 +133,7 @@ Release binaries print their release tag, for example `4cget 1.7`. Local builds 
 > All flags use the `--` prefix. For example, use `--o` instead of `-o`. `--monitor` and `--sleep` cannot be combined.
 
 
-## MCP
+#### MCP
 
 Start the same binary with `4cget --mcp` over stdio (CLI usage is unchanged):
 
