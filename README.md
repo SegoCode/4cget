@@ -135,7 +135,7 @@ Release binaries print their release tag, for example `4cget 1.7`. Local builds 
 
 #### MCP
 
-Start the same binary with `4cget --mcp` over stdio (CLI usage is unchanged):
+Start the same binary with `4cget --mcp` over stdio:
 
 ```json
 {
